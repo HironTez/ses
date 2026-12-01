@@ -14,5 +14,5 @@ on top of [shpool](https://github.com/shell-pool/shpool), used over ET
 
 Requires bash, shpool, fzf (>= 0.74 for the tree view's focus handling), jq, curl.
 
-Setup, design notes and troubleshooting: `~/agents/docs/remote-sessions-shpool.md`
-(private docs repo).
+<img width="1318" height="424" alt="image" src="https://github.com/user-attachments/assets/351f9166-b41a-4754-9a47-ee51c96810a2" />
+
