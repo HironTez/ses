@@ -1,0 +1,10 @@
+# bash completion for ses (shpool session picker)
+_ses() {
+  local cur=${COMP_WORDS[COMP_CWORD]}
+  if [[ $cur == -* ]]; then
+    COMPREPLY=($(compgen -W '-l -k -d -b -h' -- "$cur"))
+  else
+    COMPREPLY=($(compgen -W "$(shpool list -j 2>/dev/null | jq -r '.sessions[].name')" -- "$cur"))
+  fi
+}
+complete -F _ses ses

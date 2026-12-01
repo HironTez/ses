@@ -1,0 +1,755 @@
+#!/usr/bin/env bash
+# ses — pick, create and reattach persistent shell sessions (shpool + fzf).
+#
+#   ses                 picker: Enter attach, type a new name + Enter to create,
+#                       ctrl-n new, ctrl-x kill, ctrl-r refresh (also every 2s),
+#                       ctrl-t list / tree by working directory, ? preview, Esc quit
+#   ses NAME            attach to NAME (taking it over from another client),
+#                       or create it in the current directory
+#                       NAME can be any text ("fix login bug"): it is kept as the
+#                       session's label, and shpool gets a key made from it
+#                       ("fix-login-bug"); NAME matches either
+#   ses -b NAME         create NAME in the background without attaching
+#   ses -l              list sessions
+#   ses -k NAME...      kill sessions
+#   ses -d              detach the current session (same as Ctrl-q)
+#   ses --keys          show the bytes this terminal sends per key, e.g. to check
+#                       that Ctrl-Shift-q detaches as well
+#   ses --term-state    ask this terminal which modes are on (focus reports, alternate
+#                       screen, kitty keys...); `touch ~/.cache/ses-debug` makes the
+#                       picker log attaches and these states to $XDG_RUNTIME_DIR/ses-debug.log
+#   ses --watchdog [-n] detach viewers stuck on unreachable terminals
+#                       (run by ses-watchdog.service; -n: dry run)
+#
+# From a client:  et HOST -c ses      (or: et HOST -c 'ses NAME')
+# Docs: ~/agents/docs/remote-sessions-shpool.md
+set -uo pipefail
+
+SELF=$(realpath "$0")
+NEW_ROW='+new'   # not a valid session name, so it can't collide
+
+die() { printf 'ses: %s\n' "$*" >&2; exit 1; }
+
+valid_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+
+sessions_json() { shpool list -j 2>/dev/null || echo '{"sessions":[]}'; }
+
+# `shpool list` takes ~0.5s. The picker exports SES_CACHE: rows() saves what it
+# read there and the preview reuses it, so moving the cursor stays instant.
+cached_json() {
+  if [[ -n ${SES_CACHE:-} && -s $SES_CACHE ]]; then cat "$SES_CACHE"; else sessions_json; fi
+}
+
+exists() {
+  sessions_json | jq -e --arg n "$1" 'any(.sessions[]; .name == $n)' >/dev/null
+}
+
+# --- labels -------------------------------------------------------------------
+# A session can be created under any text ("fix login bug"). That text is kept
+# as its label, shown in the picker, and shpool gets a key made from it
+# ("fix-login-bug"). One file per labelled session: $LABEL_DIR/KEY holds the
+# label. The runtime dir is cleared on reboot, which ends all sessions anyway.
+
+LABEL_DIR="${XDG_RUNTIME_DIR:-/tmp}/ses-labels"
+
+label_of() { [[ -f $LABEL_DIR/$1 ]] && cat "$LABEL_DIR/$1"; }
+
+display_name() { local l; l=$(label_of "$1") && [[ -n $l ]] && printf '%s\n' "$l" || printf '%s\n' "$1"; }
+
+forget_label() { rm -f "$LABEL_DIR/$1"; }
+
+prune_labels() {  # drop labels of sessions that are gone (older than a minute: not one being created)
+  local json=$1 f
+  [[ -d $LABEL_DIR ]] || return 0
+  local names; names=$(jq -r '.sessions[].name' <<<"$json")
+  while IFS= read -r f; do
+    grep -qxF -- "${f##*/}" <<<"$names" || rm -f "$f"
+  done < <(find "$LABEL_DIR" -maxdepth 1 -type f -mmin +1 2>/dev/null)
+}
+
+clean_label() {  # no control characters (tabs and newlines would break the rows), trimmed, <= 60 chars
+  local s
+  s=$(printf '%s' "$1" | tr -d '\000-\037\177')
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s\n' "${s:0:60}"
+}
+
+slugify() {  # "Fix: über bug" -> "Fix-uber-bug"; fails if nothing usable is left
+  local s
+  s=$(iconv -f UTF-8 -t ASCII//TRANSLIT <<<"$1" 2>/dev/null) || s=$1
+  s=$(sed -E 's/[^A-Za-z0-9._-]+/-/g; s/-{2,}/-/g; s/^[._-]+//; s/[._-]+$//' <<<"$s")
+  valid_name "$s" && printf '%s\n' "$s"
+}
+
+lookup() {  # existing session by key, or else by label -> key
+  local input=$1 f
+  exists "$input" && { printf '%s\n' "$input"; return 0; }
+  for f in "$LABEL_DIR"/*; do
+    [[ -f $f && $(<"$f") == "$input" ]] || continue
+    exists "${f##*/}" && { printf '%s\n' "${f##*/}"; return 0; }
+  done
+  return 1
+}
+
+RES_KEY='' RES_LABEL=''   # set by resolve()
+
+resolve() {  # INPUT -> RES_KEY (existing session, or a free key for a new one) and RES_LABEL
+  local input=$1 label base i=2
+  RES_KEY='' RES_LABEL=''
+  RES_KEY=$(lookup "$input") && return 0
+  label=$(clean_label "$input")
+  [[ -n $label ]] || return 1
+  if valid_name "$label"; then
+    RES_KEY=$label
+  else
+    RES_KEY=$(slugify "$label") || RES_KEY=$(next_free_name)
+    RES_LABEL=$label
+  fi
+  base=$RES_KEY
+  while exists "$RES_KEY"; do RES_KEY="$base-$((i++))"; done
+}
+
+save_label() {  # KEY LABEL: remember the label of a session about to be created (none: forget)
+  forget_label "$1"
+  [[ -n $2 ]] || return 0
+  mkdir -p "$LABEL_DIR" && printf '%s\n' "$2" > "$LABEL_DIR/$1"
+}
+
+ago() {  # milliseconds since epoch -> "5m", "3h", "2d"
+  local s=$(( $(date +%s) - $1 / 1000 ))
+  if   (( s < 60 ));    then echo "now"
+  elif (( s < 3600 ));  then echo "$((s / 60))m"
+  elif (( s < 86400 )); then echo "$((s / 3600))h"
+  else                       echo "$((s / 86400))d"
+  fi
+}
+
+fg_pgid() {  # foreground process group of the session's terminal; fails if the shell itself is
+  local shell=$1 stat tpgid
+  stat=$(cat "/proc/$shell/stat" 2>/dev/null) || return 1
+  stat=${stat##*) }
+  tpgid=$(awk '{print $6}' <<<"$stat")
+  [[ -n $tpgid && $tpgid != "$shell" && $tpgid -gt 0 ]] || return 1
+  echo "$tpgid"
+}
+
+fg_command() {  # what is running in the foreground of the session's terminal
+  local pgid cmd
+  [[ -d /proc/$1 ]] || { echo '?'; return; }
+  pgid=$(fg_pgid "$1") || { echo '-'; return; }
+  cmd=$(tr '\0' ' ' < "/proc/$pgid/cmdline" 2>/dev/null)
+  cmd=${cmd% }
+  [[ -n $cmd ]] || cmd=$(cat "/proc/$pgid/comm" 2>/dev/null)
+  cmd=${cmd/#$HOME/\~}
+  printf '%s\n' "${cmd:0:50}"
+}
+
+entered() {  # "project work/foo" / "domain work" if the foreground process is `project|domain enter TARGET`
+  local pgid arg tool='' seen_enter=0
+  pgid=$(fg_pgid "$1") || return 1
+  while IFS= read -r -d '' arg; do
+    if (( seen_enter )); then
+      [[ $arg == -* ]] && continue
+      printf '%s %s\n' "$tool" "$arg"; return 0
+    elif [[ -n $tool ]]; then
+      [[ $arg == enter ]] && seen_enter=1 || return 1
+    elif [[ ${arg##*/} == domain || ${arg##*/} == project ]]; then
+      tool=${arg##*/}
+    fi
+  done < "/proc/$pgid/cmdline" 2>/dev/null
+  return 1
+}
+
+domain_target() { local e; e=$(entered "$1") || return 1; printf '%s\n' "${e#* }"; }  # "work/foo"
+
+work_dir() {  # where the session works: the host dir of the project (or domain) it entered, else its shell's cwd
+  local e tool target d=''
+  if e=$(entered "$1"); then
+    tool=${e%% *} target=${e#* }
+    case $tool in
+      project) [[ $target == */* ]] && d=$HOME/domains/${target%%/*}/data/projects/${target#*/} ;;
+      domain)  d=$HOME/domains/${target%%/*} ;;
+    esac
+    [[ -n $d && -d $d ]] && { printf '%s\n' "$d"; return 0; }
+  fi
+  readlink "/proc/$1/cwd" 2>/dev/null || echo '?'
+}
+
+activity() {  # the deepest thing worth showing: app title > project > foreground command
+  local shell=$1 title=$2 target fg
+  fg=$(fg_command "$shell")
+  # An app's title (e.g. Claude's session name), unless it's a shell prompt's
+  # "user@host:dir" or the host shell is idle (a title left over from an exited app).
+  if [[ -n $title && $fg != - && ! $title =~ ^[^\ @]+@[^\ :]+: ]]; then
+    printf '%s\n' "${title:0:60}"
+  elif target=$(domain_target "$shell"); then
+    printf '\e[32m%s\e[0m\n' "$target"
+  else
+    printf '\e[2m%s\e[0m\n' "$fg"
+  fi
+}
+
+# --- view: flat list or tree by working directory -----------------------------
+# ctrl-t in the picker switches; the choice is kept across pickers and reboots.
+
+VIEW_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/ses/view"
+
+view_mode() { [[ $(cat "$VIEW_FILE" 2>/dev/null) == tree ]] && echo tree || echo flat; }
+
+toggle_view() {
+  local next=tree
+  [[ $(view_mode) == tree ]] && next=flat
+  mkdir -p "${VIEW_FILE%/*}" && printf '%s\n' "$next" > "$VIEW_FILE"
+}
+
+DIR_ROW='+dir:'   # id prefix of a directory row in the tree view (+dir:/abs/path); not selectable
+
+rows() {  # name<TAB>pretty line: "new session" first, then most recently used
+  # Most important first, so a narrow screen cuts off the least useful part:
+  #   ● name  activity  attached|age cwd
+  # Rows only change when something real changes (age has minute resolution,
+  # Claude's spinner frames are folded into one glyph), so auto-refresh does not
+  # redraw an idle list.
+  local json name status shell last title cwd state when
+  local -a names labels states whats whens cwds wdirs
+  json=$(sessions_json)
+  if [[ -n ${SES_CACHE:-} ]]; then
+    printf '%s\n' "$json" > "$SES_CACHE.$$" && mv -f "$SES_CACHE.$$" "$SES_CACHE"
+  fi
+  prune_labels "$json"
+  while IFS=$'\x1f' read -r name status shell last title; do
+    cwd=$(readlink "/proc/$shell/cwd" 2>/dev/null || echo '?')
+    if [[ $status == Attached ]]; then
+      state=$'\e[33m●\e[0m' when=attached
+    else
+      state=$'\e[32m○\e[0m' when=$(ago "$last")
+    fi
+    names+=("$name") labels+=("$(display_name "$name")") states+=("$state")
+    whens+=("$when") cwds+=("$cwd") wdirs+=("$(work_dir "$shell")") whats+=("$(activity "$shell" "$title")")
+  done < <(jq -r '.sessions
+      | sort_by(-([.last_connected_at_unix_ms, .last_disconnected_at_unix_ms] | max))[]
+      | [.name, .status, .shell_pid,
+         ([.last_connected_at_unix_ms, .last_disconnected_at_unix_ms] | max),
+         ((.window_title // "") | explode | map(select(. >= 32 and . != 127))
+          # spinner frames (◐◑◒◓, braille) -> one "working" glyph
+          | if length > 0 and ((.[0] >= 9680 and .[0] <= 9683) or (.[0] >= 10240 and .[0] <= 10495))
+            then .[0] = 9680 else . end
+          | implode)]
+      | map(tostring) | join("\u001f")' <<<"$json")
+  printf '%s\t\e[36m+ new session\e[0m\n' "$NEW_ROW"
+  if [[ $(view_mode) == tree ]]; then tree_rows; else flat_rows; fi
+}
+
+# flat_rows / tree_rows / tree_node print the arrays rows() collected (bash's
+# dynamic scoping makes rows()'s locals visible here).
+# Pad by characters, not bytes (printf's width counts bytes): labels may be UTF-8.
+
+flat_rows() {  # ● name  activity  attached|age cwd   (most recently used first)
+  local i cwd width=4 pad
+  for i in "${!names[@]}"; do (( ${#labels[i]} > width )) && width=${#labels[i]}; done
+  (( width > 20 )) && width=20
+  for i in "${!names[@]}"; do
+    cwd=${cwds[i]}
+    [[ $cwd == "$HOME" || $cwd == "$HOME"/* ]] && cwd="~${cwd#"$HOME"}"
+    [[ $cwd == '~' ]] && cwd=''
+    pad=$(( width - ${#labels[i]} )); (( pad < 0 )) && pad=0
+    printf '%s\t%s \e[1m%s\e[0m%*s  %s  \e[2m%s\e[0m\n' \
+      "${names[i]}" "${states[i]}" "${labels[i]}" "$pad" '' "${whats[i]}" "${whens[i]}${cwd:+ $cwd}"
+  done
+}
+
+tree_rows() {  # sessions grouped under their working directories:
+  #   ~
+  #   ├─ ○ s1          -  3h
+  #   └─ domains/work/data/projects
+  #      ├─ agent-toolkit
+  #      │  └─ ● review  ✳ Review PR  attached
+  #      └─ knowledge-base
+  #         └─ ○ kb    -  2d
+  # A session's directory is the project's (or domain's) host dir if it ran
+  # `project|domain enter`, else its shell's cwd (work_dir).
+  # Directories without sessions of their own and with one subdirectory are
+  # folded into one row. Sessions come before subdirectories; both, and the
+  # top-level roots (~, /, ? for an unknown cwd), are ordered by most recent use.
+  local -A kids=() here=() seen=()
+  local -a roots=() parts=() t_ids=() t_pre=() t_text=() t_sess=()
+  local i p root rest key child comp
+  for i in "${!names[@]}"; do
+    p=${wdirs[i]}
+    if [[ $p == "$HOME" || $p == "$HOME"/* ]]; then root=$HOME rest=${p#"$HOME"}
+    elif [[ $p == /* ]]; then root=/ rest=$p
+    else root=$p rest=''
+    fi
+    [[ -n ${seen[$root]+x} ]] || { seen[$root]=1; roots+=("$root"); }
+    key=$root
+    IFS=/ read -ra parts <<<"$rest"
+    for comp in "${parts[@]}"; do
+      [[ -n $comp ]] || continue
+      child=${key%/}/$comp
+      [[ -n ${seen[$child]+x} ]] || { seen[$child]=1; kids[$key]+="$child"$'\n'; }
+      key=$child
+    done
+    here[$key]+="$i "
+  done
+  for root in "${roots[@]}"; do
+    case $root in "$HOME") p='~' ;; *) p=$root ;; esac
+    tree_node "$root" "$p" '' ''
+  done
+
+  local j s width=4 pad
+  for j in "${!t_ids[@]}"; do
+    [[ -n ${t_sess[j]} ]] || continue
+    s=${t_sess[j]}
+    (( ${#t_pre[j]} + ${#labels[s]} > width )) && width=$(( ${#t_pre[j]} + ${#labels[s]} ))
+  done
+  (( width > 32 )) && width=32
+  for j in "${!t_ids[@]}"; do
+    if [[ -z ${t_sess[j]} ]]; then
+      printf '%s\t\e[2m%s\e[0m\e[1;34m%s\e[0m\n' "${t_ids[j]}" "${t_pre[j]}" "${t_text[j]}"
+    else
+      s=${t_sess[j]}
+      pad=$(( width - ${#t_pre[j]} - ${#labels[s]} )); (( pad < 0 )) && pad=0
+      printf '%s\t\e[2m%s\e[0m%s \e[1m%s\e[0m%*s  %s  \e[2m%s\e[0m\n' \
+        "${names[s]}" "${t_pre[j]}" "${states[s]}" "${labels[s]}" "$pad" '' "${whats[s]}" "${whens[s]}"
+    fi
+  done
+}
+
+tree_node() {  # KEY NAME LEAD PREFIX: the row for directory KEY, then its sessions and subdirectories
+  local key=$1 name=$2 lead=$3 pre=$4 k it conn next i j n
+  local -a items=()
+  # fold a chain of directories that hold no session and have one subdirectory
+  while [[ -z ${here[$key]:-} ]]; do
+    k=${kids[$key]:-}
+    [[ -n $k && $k != *$'\n'?* ]] || break
+    key=${k%$'\n'}
+    if [[ $name == / ]]; then name=/${key##*/}; else name+=/${key##*/}; fi
+  done
+  t_ids+=("$DIR_ROW$key") t_pre+=("$lead") t_text+=("$name") t_sess+=('')
+  for i in ${here[$key]:-}; do items+=("s:$i"); done
+  while IFS= read -r k; do [[ -n $k ]] && items+=("d:$k"); done <<<"${kids[$key]:-}"
+  n=${#items[@]}
+  for j in "${!items[@]}"; do
+    if (( j == n - 1 )); then conn='└─ ' next='   '; else conn='├─ ' next='│  '; fi
+    it=${items[j]}
+    if [[ $it == s:* ]]; then
+      t_ids+=('') t_pre+=("$pre$conn") t_text+=('') t_sess+=("${it#s:}")
+    else
+      tree_node "${it#d:}" "${it##*/}" "$pre$conn" "$pre$next"
+    fi
+  done
+}
+
+preview() {
+  local name=$1 shell json
+  if [[ $name == "$NEW_ROW" ]]; then
+    echo 'Create a session: type its name and press Enter (or ctrl-n).'
+    return
+  fi
+  if [[ $name == "$DIR_ROW"* ]]; then
+    echo "directory: ${name#"$DIR_ROW"}"
+    return
+  fi
+  json=$(cached_json)
+  shell=$(jq -r --arg n "$name" '.sessions[] | select(.name == $n) | .shell_pid' <<<"$json")
+  [[ -n $shell ]] || { echo "gone"; return; }
+  echo "name:     $name"
+  label_of "$name" | sed 's/^/label:    /'
+  jq -r --arg n "$name" '
+    def t: if . == null then "-" else . / 1000 | strflocaltime("%Y-%m-%d %H:%M") end;
+    .sessions[] | select(.name == $n)
+    | "title:    \(.window_title // "")",
+      "status:   \(.status)",
+      "started:  \(.started_at_unix_ms | t)",
+      (select(.status != "Attached")
+        | "attached: \(.last_connected_at_unix_ms | t)  (last time)",
+          "detached: \(.last_disconnected_at_unix_ms | t)")' <<<"$json"
+  echo "cwd:      $(readlink "/proc/$shell/cwd" 2>/dev/null)"
+  local target
+  target=$(domain_target "$shell") && echo "project:  $target  ($(work_dir "$shell"))"
+  echo "detach:   Ctrl-q (back to this picker)"
+  echo
+  ps -o pid,etime,args --forest -s "$shell" 2>/dev/null | cut -c1-200
+}
+
+no_nesting() {
+  [[ -z ${SHPOOL_SESSION_NAME:-} ]] && return
+  die "already inside session '$SHPOOL_SESSION_NAME'; detach first (Ctrl-q or 'ses -d')"
+}
+
+# --- stuck viewers ------------------------------------------------------------
+# A viewer (`shpool attach`) copies the session's output to its terminal. When
+# that terminal is an ET tab whose client went away, ET eventually stops reading
+# it, the viewer blocks in write(), shpool blocks on the viewer, and the program
+# in the session freezes as soon as it prints. Such a viewer also can't be
+# force-detached ("already has a terminal which remains attached"). The
+# watchdog (ses-watchdog.service) drops these viewers; the session keeps running.
+# The dropped tab gets a marker; its ses sends the terminal a status query and\n# reattaches when the answer comes back, i.e. when the tab is live again.
+
+DROP_DIR="${XDG_RUNTIME_DIR:-/tmp}/ses-dropped"
+
+drop_marker() {  # /dev/pts/9 -> $DROP_DIR/pts-9
+  local t=${1#/dev/}
+  printf '%s/%s\n' "$DROP_DIR" "${t//\//-}"
+}
+
+viewer_stuck() {  # PID is a `shpool attach` blocked writing to its terminal right now
+  local pid=$1 t sc
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -Eq '^(\S*/)?shpool attach ' || return 1
+  for t in /proc/"$pid"/task/*; do
+    if sc=$(cat "$t/syscall" 2>/dev/null); then
+      [[ $sc == "1 0x1 "* ]] && return 0                      # write(1, ...)
+    elif [[ $(cat "$t/wchan" 2>/dev/null) == wait_woken ]]; then
+      return 0                                                # no ptrace access: best guess
+    fi
+  done
+  return 1
+}
+
+drop_viewer() {  # detach viewer PID (the session keeps running); REASON goes to the log
+  local pid=$1 reason=$2 name tty
+  name=$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | tail -n1)
+  tty=$(readlink "/proc/$pid/fd/1" 2>/dev/null)
+  if [[ $tty == /dev/pts/* ]]; then
+    mkdir -p "$DROP_DIR" && printf '%s\n' "$name" > "$(drop_marker "$tty")"
+  fi
+  echo "dropping viewer $pid of '$name' on ${tty:-?}: $reason"
+  kill -TERM "$pid" 2>/dev/null
+  for _ in {1..30}; do [[ -d /proc/$pid ]] || return 0; sleep 0.1; done
+  kill -KILL "$pid" 2>/dev/null
+}
+
+watchdog() {  # drop viewers stuck with no I/O progress for STRIKES checks in a row
+  local dry=${1:-} interval=${SES_WATCHDOG_INTERVAL:-10} need=${SES_WATCHDOG_STRIKES:-3}
+  local only=${SES_WATCHDOG_SESSION:-} pid key io
+  local -A strikes=() last_io=() next=() next_io=()
+  echo "ses watchdog: checking viewers every ${interval}s, dropping after $need stuck checks${dry:+ (dry run)}"
+  while true; do
+    next=() next_io=()
+    for pid in $(pgrep -u "$UID" -x shpool); do
+      viewer_stuck "$pid" || continue
+      [[ -z $only ]] || tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | tail -n1 | grep -qx -- "$only" || continue
+      key="$pid:$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)"   # pid + start time
+      io=$(grep -E '^(rchar|wchar):' "/proc/$pid/io" 2>/dev/null | tr '\n' ' ')
+      next_io[$key]=$io
+      if [[ -n ${last_io[$key]+x} && ${last_io[$key]} == "$io" ]]; then
+        next[$key]=$(( ${strikes[$key]:-1} + 1 ))
+      else
+        next[$key]=1
+      fi
+    done
+    strikes=() last_io=()
+    for key in "${!next[@]}"; do
+      if (( next[$key] >= need )); then
+        if [[ -n $dry ]]; then
+          echo "would drop viewer ${key%%:*} ($(tr '\0' ' ' < "/proc/${key%%:*}/cmdline" 2>/dev/null))"
+        else
+          drop_viewer "${key%%:*}" "blocked writing to its terminal for $(( (need - 1) * interval ))s+"
+          continue
+        fi
+      fi
+      strikes[$key]=${next[$key]} last_io[$key]=${next_io[$key]}
+    done
+    sleep "$interval"
+  done
+}
+
+keytest() {  # print what the terminal sends for each key press; mark shpool's detach keys
+  [[ -t 0 && -t 1 ]] || die "--keys needs a terminal"
+  local saved hex
+  saved=$(stty -g)
+  trap "stty '$saved'" EXIT   # expanded now: $saved is gone when the trap runs
+  stty raw -echo min 1 time 0
+  printf 'Press keys to see what this terminal sends. Detach is Ctrl-q, i.e. the byte 11\r\n'
+  printf '(set in ~/.config/shpool/config.toml); Ctrl-Shift-q detaches too if it sends 11.\r\n'
+  printf 'q or Ctrl-c quits.\r\n\n'
+  while :; do
+    hex=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -s ' \n' ' ')
+    hex=${hex# } hex=${hex% }
+    case $hex in
+      71|03) break ;;
+      11)    printf '%-24s detach (Ctrl-q)\r\n' "$hex" ;;
+      1b\ *) printf '%-24s escape sequence: shpool does not see this as a detach key\r\n' "$hex" ;;
+      *)     printf '%s\r\n' "$hex" ;;
+    esac
+  done
+}
+
+attached_elsewhere() {
+  sessions_json | jq -e --arg n "$1" \
+    'any(.sessions[]; .name == $n and .status == "Attached")' >/dev/null
+}
+
+attach_once() {  # attach to NAME, taking it over; create it in DIR if it does not exist
+  local name=$1 dir=$2 pid rc dropped=0
+  if ! exists "$name"; then
+    shpool attach -d "$dir" "$name"
+    return
+  fi
+  shpool attach -f "$name" && return 0
+  rc=$?
+  # -f fails if the current viewer is stuck on an unreachable terminal: drop it, retry.
+  for pid in $(sessions_json | jq -r --arg n "$name" '.sessions[] | select(.name == $n) | .attachments[]?.pid'); do
+    if viewer_stuck "$pid"; then
+      drop_viewer "$pid" "taken over" >/dev/null
+      dropped=1
+    fi
+  done
+  (( dropped )) || return "$rc"
+  echo "ses: the previous viewer was stuck on an unreachable terminal; took over"
+  sleep 0.5
+  shpool attach -f "$name"
+}
+
+ATTACH_RESULT=''   # set by attach(): detached | ended | list
+
+wait_for_tab() {  # after a dropped view: wait until this tab is live again; succeed = reattach
+  local name=$1 c rest junk
+  # The query sits behind the tab's stuck output until the transport delivers
+  # it (ET: when the client reconnects), and only a live terminal answers it.
+  # If the tab's buffer is completely full, the printf itself waits for that.
+  # Echo off, so the answer isn't printed as ^[[0n.
+  stty -echo -icanon min 1 time 0 2>/dev/null
+  printf '\n[ses: %s was detached because this tab was unreachable]\n' "$name"
+  printf 'Reattaching when this tab is back (Enter: reattach now, any other key: session list) '
+  printf '\e[5n'                                   # Device Status Report; answer: ESC [ 0 n
+  while IFS= read -rsn1 c; do
+    if [[ $c == $'\e' ]]; then
+      IFS= read -rsn3 -t 0.1 rest
+      [[ $rest == '[0n' ]] && break                 # the terminal answered: tab is live
+      c=x                                           # Esc or another escape sequence
+    fi
+    break
+  done
+  # Swallow anything else that arrives with it (e.g. extra answers).
+  while IFS= read -rsn64 -t 0.2 junk; do :; done
+  echo
+  [[ $c == $'\e' || -z $c ]]                       # answer or Enter: reattach; other key: list
+}
+
+open_session() {  # INPUT DIR: attach to the session INPUT names (key or label), or create it
+  resolve "$1" || die "empty session name"
+  exists "$RES_KEY" || save_label "$RES_KEY" "$RES_LABEL"
+  attach "$RES_KEY" "$2"
+}
+
+attach() {  # attach to NAME (create it in DIR); if the watchdog drops this view, reattach when the tab is back
+  local name=$1 dir=${2:-.} me marker='' saved='' shown
+  valid_name "$name" || die "bad session name '$name' (use letters, digits, . _ -)"
+  no_nesting
+  me=$(tty 2>/dev/null) && [[ $me == /dev/* ]] && marker=$(drop_marker "$me")
+  [[ -n $marker ]] && rm -f "$marker"
+  saved=$(stty -g 2>/dev/null)
+  reset_modes "before attach $name"
+  attach_once "$name" "$dir"
+  debug "attach $name returned $? (dropped-viewer marker: $([[ -n $marker && -e $marker ]] && echo yes || echo no))"
+  while [[ -n $marker && -e $marker ]]; do
+    rm -f "$marker"
+    # The killed viewer may have left the terminal raw.
+    [[ -n $saved ]] && stty "$saved" 2>/dev/null
+    shown=$(display_name "$name")
+    if wait_for_tab "$shown"; then local go=1; else local go=0; fi
+    [[ -n $saved ]] && stty "$saved" 2>/dev/null
+    if ! exists "$name"; then
+      printf '[ses: %s has ended in the meantime]\n' "$shown"
+      forget_label "$name"
+      ATTACH_RESULT=list; return 0
+    fi
+    if (( ! go )); then
+      ATTACH_RESULT=list; return 0
+    fi
+    if attached_elsewhere "$name"; then
+      printf '[ses: %s is attached on another device now]\n' "$shown"
+      ATTACH_RESULT=list; return 0
+    fi
+    attach_once "$name" "$dir"
+  done
+  if exists "$name"; then ATTACH_RESULT=detached; else ATTACH_RESULT=ended; forget_label "$name"; fi
+}
+
+next_free_name() {
+  local i=1 names
+  names=$(sessions_json | jq -r '.sessions[].name')
+  while grep -qx "s$i" <<<"$names"; do ((i++)); done
+  echo "s$i"
+}
+
+ask_name() {  # prints the name; fails on Esc / ctrl-c
+  local name rc
+  # fzf instead of `read -e` so that Esc cancels. With no input lines, Enter
+  # exits 1 and --print-query still prints what was typed.
+  name=$(fzf --print-query --query="${1:-}" --prompt='New session name: ' \
+      --layout=reverse --height=3 --info=hidden --no-separator \
+      --header='enter create (any text; empty = next free sN) · esc cancel' </dev/null)
+  rc=$?
+  (( rc == 0 || rc == 1 )) || return 1
+  name=$(head -n1 <<<"$name")
+  [[ -n $name ]] || name=$(next_free_name)
+  printf '%s\n' "$name"
+}
+
+auto_refresh() {  # every 2s: if the rows changed, tell the picker on SOCK to reload them
+  local sock=$1 file=$2
+  while sleep 2; do
+    [[ -S $sock ]] || continue
+    rows > "$file.new" 2>/dev/null
+    cmp -s "$file.new" "$file" && continue
+    mv -f "$file.new" "$file"
+    curl -s -m 1 --unix-socket "$sock" http://fzf \
+      -d "reload-sync(cat '$file')" >/dev/null 2>&1
+  done
+}
+
+DEBUG_LOG="${XDG_RUNTIME_DIR:-/tmp}/ses-debug.log"
+debug_on() { [[ -e $HOME/.cache/ses-debug ]]; }
+debug() { debug_on && printf '%s %s %s: %s\n' "$(date +%T.%3N)" "$$" "$(tty 2>/dev/null)" "$*" >> "$DEBUG_LOG"; return 0; }
+
+term_state() {  # ask the terminal which modes are on; prints e.g. "focus=on alt=off ..."
+  { : < /dev/tty > /dev/tty; } 2>/dev/null || { echo "no terminal"; return; }
+  local saved reply mode name state out=''
+  saved=$(stty -g < /dev/tty)
+  stty raw -echo < /dev/tty
+  # DECRQM for each mode, the kitty keyboard flags, then DA1: every terminal answers
+  # DA1, and in order, so its reply (ending in "c") marks the end of the answers.
+  printf '\e[?1004$p\e[?1049$p\e[?2004$p\e[?1000$p\e[?1003$p\e[?2026$p\e[?u\e[c' > /dev/tty
+  IFS= read -r -s -d c -t 3 reply < /dev/tty
+  stty "$saved" < /dev/tty
+  for mode in 1004:focus 1049:alt 2004:paste 1000:mouse 1003:mouse-any 2026:sync; do
+    name=${mode#*:} mode=${mode%%:*}
+    if [[ $reply =~ \[\?$mode\;([0-4])\$y ]]; then
+      case ${BASH_REMATCH[1]} in 1|3) state=on ;; 2|4) state=off ;; *) state=unknown ;; esac
+    else
+      state='?'
+    fi
+    out+="$name=$state "
+  done
+  if [[ $reply =~ \[\?([0-9]+)u ]]; then out+="kitty-keys=${BASH_REMATCH[1]}"; else out+='kitty-keys=?'; fi
+  printf '%s\n' "$out"
+}
+
+reset_modes() {  # undo terminal modes a session's app left on in this tab (it was detached
+  # or taken over mid-run; the app's "off" codes went to the tab that took over):
+  # - extended keys: kitty flags (\e[>5u) and xterm modifyOtherKeys (\e[>4;2m) make Ctrl-D
+  #   arrive at bash as \e[100;5u / \e[27;5;100~ garbage. Kitty flags are kept per screen, and a
+  #   tab that lost a full-screen app is still on the alternate screen: reset them there,
+  #   leave it, and reset them on the normal screen too;
+  # - focus reports (tab switches typed I/O into the picker), mouse and color-scheme reports;
+  # - visible leftovers: hidden cursor, cursor shape, line-drawing charset, an open hyperlink.
+  [[ -t 1 ]] || return 0
+  debug_on && debug "reset (${1:-}) before: $(term_state)"
+  local keys='\e[<99u\e[=0;1u'
+  # Leaving the alternate screen also restores a saved cursor, and Ghostty does that even
+  # when the tab isn't on the alternate screen (to a stale position, by default the top
+  # left): save and restore the cursor around it, so a tab on the normal screen stays put.
+  printf "${keys}\\e7\\e[?1049l\\e8${keys}"'\e[>4m\e[?1004l\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[?1016l\e[?2031l'
+  printf '\e[?25h\e[0 q\e(B\017\e]8;;\e\\'
+  debug_on && debug "reset (${1:-}) after:  $(term_state)"
+  return 0
+}
+
+picker() {
+  command -v fzf >/dev/null || die "fzf is not installed"
+  no_nesting
+  local out query key pick name refresher
+  local base="${XDG_RUNTIME_DIR:-/tmp}/ses-picker.$$"
+  local sock="$base.sock" rows_file="$base.rows"
+  export SES_CACHE="$base.json"
+  trap 'rm -f "$sock" "$rows_file" "$rows_file.new" "$SES_CACHE"' EXIT
+  local header=$'enter attach/create · ^N new · ^X kill\n^R refresh · ^T tree/list · ? preview · esc quit'
+  # A picker can run for days in a tab. bash keeps the functions it loaded at
+  # startup, so after ses is updated, re-exec it with the new code.
+  # Directory rows of the tree view can't be selected: the cursor steps over them in
+  # the direction it was moving (it stays only if nothing else is that way), and
+  # Enter on one does nothing, or creates the typed name like when nothing matches.
+  local skip_dir='[[ {1} == "'"$DIR_ROW"'"* ]] || exit 0
+    case $FZF_KEY in up|ctrl-k|ctrl-p|page-up|half-page-up|scroll-up|shift-up|alt-up) echo up ;; *) echo down ;; esac'
+  local enter='[[ {1} == "'"$DIR_ROW"'"* && -z {q} ]] && echo ignore || echo accept'
+  local loaded
+  loaded=$(stat -c %Y "$SELF" 2>/dev/null)
+  while true; do
+    if [[ $(stat -c %Y "$SELF" 2>/dev/null) != "$loaded" ]] && bash -n "$SELF" 2>/dev/null; then
+      rm -f "$sock" "$rows_file" "$rows_file.new" "$SES_CACHE"
+      exec "$SELF"
+    fi
+    rm -f "$sock"
+    reset_modes picker
+    rows > "$rows_file"
+    auto_refresh "$sock" "$rows_file" &
+    refresher=$!
+    # Preview on the right when it gets >= 50 columns (terminal ~100), else below the list; ? toggles.
+    out=$(fzf --ansi --delimiter=$'\t' --with-nth=2.. --no-sort \
+        --layout=reverse --height=100% --info=inline-right \
+        --prompt='session> ' --print-query --expect=ctrl-n \
+        --listen="$sock" --id-nth=1 --header="$header" \
+        --preview="'$SELF' --preview {1}" --preview-window='right,50%,wrap,<50(down,50%,wrap)' \
+        --bind='?:toggle-preview' \
+        --bind="focus:transform:$skip_dir" --bind="enter:transform:$enter" \
+        --bind="ctrl-t:execute-silent('$SELF' --toggle-view)+reload-sync('$SELF' --rows | tee '$rows_file')" \
+        --bind="ctrl-r:reload-sync('$SELF' --rows | tee '$rows_file')+refresh-preview" \
+        --bind="ctrl-x:execute('$SELF' --kill-confirm {1})+reload('$SELF' --rows | tee '$rows_file')" \
+        < "$rows_file")
+    local rc=$?
+    kill "$refresher" 2>/dev/null; wait "$refresher" 2>/dev/null
+    (( rc == 130 )) && return 0          # Esc / ctrl-c
+    query=$(sed -n 1p <<<"$out")
+    key=$(sed -n 2p <<<"$out")
+    pick=$(sed -n 3p <<<"$out" | cut -f1)
+
+    [[ $pick == "$DIR_ROW"* ]] && pick=''   # directory row: as if nothing matched
+    if [[ $key == ctrl-n || $pick == "$NEW_ROW" ]]; then
+      name=$(ask_name "$query") || continue
+    elif [[ -n $pick ]]; then
+      name=$pick
+    elif [[ -n $query ]]; then
+      name=$query                       # nothing matched: create it
+    else
+      continue
+    fi
+    if ! resolve "$name"; then
+      continue                          # only blanks / control characters typed
+    fi
+    name=$RES_KEY
+    exists "$name" || save_label "$name" "$RES_LABEL"
+
+    attach "$name" "$HOME"
+    # Detached (or taken over elsewhere): back to the picker.
+    # The shell exited: we're done, so the tab closes like a normal shell.
+    [[ $ATTACH_RESULT == ended ]] && return 0
+    [[ $ATTACH_RESULT == list ]] && { sleep 1; continue; }
+    # shpool flips the status to Disconnected a moment after detaching
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      attached_elsewhere "$name" || break
+      sleep 0.1
+    done
+    printf '\n[%s is in the background]\n' "$(display_name "$name")"
+  done
+}
+
+case "${1:-}" in
+  '')            picker ;;
+  -l|--list)     shpool list ;;
+  -k|--kill)     shift; (( $# )) || die "usage: ses -k NAME..."
+                 keys=()
+                 for a in "$@"; do k=$(lookup "$a") || die "no session '$a'"; keys+=("$k"); done
+                 shpool kill "${keys[@]}" && for k in "${keys[@]}"; do forget_label "$k"; done ;;
+  --kill-confirm) [[ $2 == "$NEW_ROW" || $2 == "$DIR_ROW"* ]] && exit 0
+                 read -r -n1 -p "Kill session '$(display_name "$2")' and everything running in it? [y/N] " ans </dev/tty
+                 [[ $ans == [yY] ]] && shpool kill "$2" >/dev/null 2>&1 && forget_label "$2"; exit 0 ;;
+  -d|--detach)   shift; shpool detach "$@" ;;
+  -b|--bg)       shift; (( $# == 1 )) || die "usage: ses -b NAME"
+                 resolve "$1" || die "empty session name"
+                 exists "$RES_KEY" && die "session '$1' already exists ($RES_KEY)"
+                 save_label "$RES_KEY" "$RES_LABEL"
+                 shpool attach -b -d . "$RES_KEY" && echo "$RES_KEY" ;;
+  --rows)        rows ;;
+  --toggle-view) toggle_view ;;
+  --preview)     preview "$2" ;;
+  --watchdog)    watchdog "${2:-}" ;;
+  --keys)        keytest ;;
+  --term-state)  term_state ;;
+  -h|--help)     sed -n '2,/^set -uo/s/^# \{0,1\}//p' "$SELF" ;;
+  -*)            die "unknown option '$1' (see ses -h)" ;;
+  *)             (( $# == 1 )) || die "usage: ses [NAME]"; open_session "$1" .
+                 [[ $ATTACH_RESULT == list ]] && { sleep 1; picker; } ;;
+esac

@@ -1,0 +1,15 @@
+[Unit]
+Description=Detach shpool viewers stuck on unreachable terminals (ses watchdog)
+Documentation=file:///home/v/agents/docs/remote-sessions-shpool.md
+After=shpool.service
+
+[Service]
+ExecStart=%h/bin/ses --watchdog
+Restart=always
+RestartSec=5
+# A viewer counts as stuck when it is blocked writing to its terminal with no
+# I/O progress for STRIKES checks INTERVAL seconds apart (default: ~20-30 s).
+Environment=SES_WATCHDOG_INTERVAL=10 SES_WATCHDOG_STRIKES=3
+
+[Install]
+WantedBy=default.target
